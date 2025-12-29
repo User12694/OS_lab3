@@ -302,9 +302,39 @@ create(char *path, short type, short major, short minor)
 }
 
 uint64
+sys_symlink(void)
+{
+  char path[MAXPATH], target[MAXPATH];
+  struct inode *ip;
+  int n;
+
+  if(argstr(0, target, MAXPATH) < 0 || argstr(1, path, MAXPATH) < 0)
+    return -1;
+
+  begin_op();
+  if ((ip = create(path, T_SYMLINK, 0, 0)) == 0) {
+    end_op();
+    return -1;
+  }
+  int len = strlen(target) + 1;
+  n = writei(ip, 0, (uint64) target, 0, len);
+  if (n != len) {
+    ip->nlink = 0;
+    iupdate(ip);
+    iunlockput(ip);
+    end_op();
+    return -1;
+  }
+  iunlockput(ip);
+  end_op();
+//  printf("sys_symlink: Successfully created symlink from %s to %s. \n", path, target);
+  
+  return 0;
+}
+uint64
 sys_open(void)
 {
-  char path[MAXPATH];
+  char path[MAXPATH + 1];
   int fd, omode;
   struct file *f;
   struct inode *ip;
@@ -316,12 +346,15 @@ sys_open(void)
 
   begin_op();
 
+  int try_times = 0;
+  start:
   if(omode & O_CREATE){
     ip = create(path, T_FILE, 0, 0);
     if(ip == 0){
       end_op();
       return -1;
     }
+    omode &= ~O_CREATE;
   } else {
     if((ip = namei(path)) == 0){
       end_op();
@@ -332,7 +365,32 @@ sys_open(void)
       iunlockput(ip);
       end_op();
       return -1;
+    }  }
+
+  // Found the existing file. 
+  // printf("sys_open: Found file %s, type=%d\n", path, ip->type);
+
+  // Need to handle symlink files and O_NOFOLLOW mode. 
+  // Judge whether this is a symlink. 
+  if(ip->type==T_SYMLINK && !(omode & O_NOFOLLOW))
+  {
+    // printf("sys_open: Try to open symlink %s. \n", path);
+    if(++try_times>10)
+    {
+      iunlockput(ip);
+      end_op();
+      return -1;
     }
+    int nread = readi(ip, 0, (uint64)path, 0, MAXPATH);
+    if(nread <= 0 || nread > MAXPATH)
+    {
+      iunlockput(ip);
+      end_op();
+      return -1;
+    }
+    path[nread] = 0; // Null terminate the path string.
+    iunlockput(ip); // Remember to release the symlink file!!! 
+    goto start;
   }
 
   if(ip->type == T_DEVICE && (ip->major < 0 || ip->major >= NDEV)){
